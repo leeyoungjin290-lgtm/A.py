@@ -216,6 +216,16 @@ def market_label(ticker: str) -> str:
     return "미국/기타"
 
 
+def price_currency(ticker: str) -> str:
+    """가격 필터용 통화 구분: KRW(원) / USD(달러) / OTHER(그 외 통화)."""
+    t = ticker.upper()
+    if t.endswith((".KS", ".KQ")):
+        return "KRW"
+    if "." not in t and not t.startswith("^"):
+        return "USD"
+    return "OTHER"
+
+
 def fmt_price(v, ticker: str) -> str:
     if v is None or pd.isna(v):
         return "-"
@@ -676,6 +686,80 @@ def price_chart(
 ETF_TICKERS = {"SPY", "QQQ", "SOXX", "TQQQ"}
 
 
+# 시장 전체에서 종목을 자동으로 찾기 위한 설정: 표시 이름 → (야후 지역코드, 거래소 코드들)
+SCREEN_MARKETS = {
+    "코스피": ("kr", ["KSC"]),
+    "코스닥": ("kr", ["KOE"]),
+    "미국/기타": ("us", ["NMS", "NYQ"]),
+    "일본": ("jp", ["JPX"]),
+    "홍콩": ("hk", ["HKG"]),
+    "대만": ("tw", ["TAI"]),
+}
+
+
+def _sp500_fallback(limit: int) -> dict:
+    """야후 스크리너가 실패했을 때 위키피디아의 S&P 500 목록으로 대체."""
+    import io
+
+    req = urllib.request.Request(
+        "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read().decode("utf-8")
+    t = pd.read_html(io.StringIO(html))[0]
+    out = {}
+    for sym, nm in zip(t["Symbol"], t["Security"]):
+        out[str(sym).replace(".", "-")] = str(nm)
+        if len(out) >= limit:
+            break
+    return out
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def discover_tickers(market: str, limit: int) -> dict:
+    """야후 파이낸스 스크리너로 해당 시장의 시가총액 상위 종목을 {티커: 이름}으로 가져온다."""
+    region, exchanges = SCREEN_MARKETS[market]
+    out = {}
+    try:
+        from yfinance import EquityQuery
+
+        q = EquityQuery(
+            "and",
+            [
+                EquityQuery("eq", ["region", region]),
+                EquityQuery("is-in", ["exchange", *exchanges]),
+            ],
+        )
+        offset = 0
+        while len(out) < limit:
+            size = min(250, limit - len(out))
+            r = yf.screen(
+                q,
+                offset=offset,
+                size=size,
+                sortField="intradaymarketcap",
+                sortAsc=False,
+            )
+            quotes = (r or {}).get("quotes", [])
+            if not quotes:
+                break
+            for x in quotes:
+                sym = x.get("symbol")
+                if sym and str(x.get("quoteType", "EQUITY")).upper() == "EQUITY":
+                    out[sym] = x.get("shortName") or x.get("longName") or sym
+            offset += len(quotes)
+    except Exception:
+        pass
+
+    if not out and market == "미국/기타":
+        try:
+            out = _sp500_fallback(limit)
+        except Exception:
+            pass
+    return out
+
+
 def build_universe(include_etf: bool = False) -> dict:
     """STOCKS 사전에서 중복(한글/영문 별칭)을 제거해 {티커: 대표이름} 반환."""
     uni = {}
@@ -774,7 +858,7 @@ def scan_universe(tickers: tuple, names: tuple) -> pd.DataFrame:
         try:
             raw = yf.download(
                 chunk,
-                period="2y",
+                period="1y",
                 auto_adjust=True,
                 progress=False,
                 group_by="ticker",
@@ -1156,8 +1240,59 @@ with tab_reco:
         key="reco_extra",
     )
 
+    scope = st.radio(
+        "스캔 범위",
+        ["등록된 종목만", "시장 전체에서 자동 탐색 (시가총액 상위)", "등록 종목 + 자동 탐색"],
+        index=2,
+        horizontal=True,
+        key="reco_scope",
+    )
+    per_market = st.slider(
+        "시장별 자동 탐색 종목 수 (시가총액 상위 N개)",
+        50,
+        500,
+        150,
+        step=50,
+        key="reco_per_market",
+        disabled=scope == "등록된 종목만",
+    )
+    st.caption(
+        "자동 탐색은 코드에 없는 종목까지 야후 파이낸스에서 시가총액 순으로 불러옵니다. "
+        "종목 수가 많을수록 스캔 시간이 길어집니다 (수백 종목 기준 수 분)."
+    )
+
+    st.markdown("**💰 가격 범위 설정** (0이면 제한 없음)")
+    p1, p2, p3, p4 = st.columns(4)
+    krw_min = p1.number_input("최소 가격 (원)", min_value=0, value=0, step=10000, key="reco_krw_min")
+    krw_max = p2.number_input("최대 가격 (원)", min_value=0, value=0, step=10000, key="reco_krw_max")
+    usd_min = p3.number_input("최소 가격 ($)", min_value=0.0, value=0.0, step=10.0, key="reco_usd_min")
+    usd_max = p4.number_input("최대 가격 ($)", min_value=0.0, value=0.0, step=10.0, key="reco_usd_max")
+    st.caption(
+        "원 범위는 코스피·코스닥 종목에, 달러 범위는 미국 종목에 적용됩니다. "
+        "일본·홍콩·유럽 등 다른 통화 종목에는 가격 범위가 적용되지 않습니다."
+    )
+
     if st.button("🔎 상승장 종목 찾기", type="primary", key="reco_run"):
-        uni = build_universe()
+        uni = {}
+        if scope != "시장 전체에서 자동 탐색 (시가총액 상위)":
+            uni.update(build_universe())  # 한글 이름이 있는 등록 종목이 우선
+        if scope != "등록된 종목만":
+            failed = []
+            with st.spinner("시장별 종목 목록 불러오는 중..."):
+                for m in sel_markets:
+                    if m not in SCREEN_MARKETS:
+                        continue
+                    found = discover_tickers(m, per_market)
+                    if not found:
+                        failed.append(m)
+                    for t, n in found.items():
+                        uni.setdefault(t, n)
+            if failed:
+                st.warning(
+                    f"{', '.join(failed)} 종목 목록을 자동으로 가져오지 못했습니다. "
+                    "해당 시장은 등록된 종목만 스캔합니다. "
+                    "(yfinance를 최신 버전으로 업데이트하면 해결되는 경우가 많습니다: pip install -U yfinance)"
+                )
         for t in [x.strip().upper() for x in extra_t.split(",") if x.strip()]:
             uni.setdefault(t, t)
         uni = {t: n for t, n in uni.items() if market_label(t) in sel_markets}
@@ -1180,6 +1315,22 @@ with tab_reco:
                 & (res["RSI"] <= max_rsi)
                 & (res["시장"].isin(sel_markets))
             ]
+            def _in_range(row):
+                cur = price_currency(row["티커"])
+                if cur == "KRW":
+                    lo, hi = krw_min, krw_max
+                elif cur == "USD":
+                    lo, hi = usd_min, usd_max
+                else:
+                    return True
+                if lo and row["현재가"] < lo:
+                    return False
+                if hi and row["현재가"] > hi:
+                    return False
+                return True
+
+            if not f.empty:
+                f = f[f.apply(_in_range, axis=1)]
             if need_macd:
                 f = f[f["MACD상승"]]
             if only_fresh:
